@@ -2,9 +2,9 @@ import { useState, useRef } from 'react';
 import type { DragEvent, MouseEvent } from 'react';
 import './index.css';
 import { callGeminiParsing } from './aiService';
-import { parseScheduleRelaxed } from './scheduleParser';
+import { parseScheduleRelaxed, splitCsvIntoChunks } from './scheduleParser';
 
-const BUILD_VERSION = '20260329-3';
+const BUILD_VERSION = '20260329-5';
 const DAYS = ['월', '화', '수', '목', '금'];
 const PERIODS = [1, 2, 3, 4, 5, 6, 7, 8];
 const TOTAL_WEEKS = 30;
@@ -80,7 +80,7 @@ export default function App() {
   const envKey = (rawEnvKey && !rawEnvKey.includes('여기에')) ? rawEnvKey : '';
   
   const [aiApiKey, setAiApiKey] = useState(() => envKey || localStorage.getItem('timetable_gemini_key') || '');
-  const [aiModel, setAiModel] = useState(() => localStorage.getItem('timetable_gemini_model') || 'gemini-1.5-flash');
+  const [aiModel, setAiModel] = useState(() => localStorage.getItem('timetable_gemini_model') || 'gemini-2.5-flash');
   const [aiExcelText, setAiExcelText] = useState('');
   const [aiMondayDesc, setAiMondayDesc] = useState('');
   const [aiTargetMode, setAiTargetMode] = useState<'new' | 'update'>('new');
@@ -240,83 +240,116 @@ export default function App() {
       let allNewSubjs: {id: string, name: string, mainInstructor: string, mainLocation: string}[] = [];
       let allNewItems: ScheduleItem[] = [];
 
-      const rangeLabel = aiTargetWeek === aiTargetWeekEnd ? `${aiTargetWeek}주차` : `${aiTargetWeek}~${aiTargetWeekEnd}주차`;
-      setAiLoadingStatus(`${rangeLabel} 통합 분석 중...`);
-      setAiProgress(0);
+      // 1. 엑셀 텍스트를 청크(Stage)로 분할
+      const STAGE_COUNT = Math.min(6, aiTargetWeekEnd - aiTargetWeek + 1);
+      const textChunks = splitCsvIntoChunks(aiExcelText, STAGE_COUNT);
+      
+      const stages: {start: number, end: number, textChunk: string}[] = [];
+      const totalRequestedWeeks = aiTargetWeekEnd - aiTargetWeek + 1;
+      const weeksPerStage = Math.max(1, Math.floor(totalRequestedWeeks / STAGE_COUNT));
+      
+      for (let i = 0; i < STAGE_COUNT; i++) {
+          const start = aiTargetWeek + i * weeksPerStage;
+          const end = i === STAGE_COUNT - 1 ? aiTargetWeekEnd : start + weeksPerStage - 1;
+          stages.push({ start, end, textChunk: textChunks[i] });
+      }
 
-      // 예상 소요 시간 계산
-      const weeksCount = aiTargetWeekEnd - aiTargetWeek + 1;
-      let estSec = Math.max(8, Math.floor(weeksCount * 1.5 + 4));
-      if (aiModel === 'gemini-1.5-pro') estSec *= 1.5;
-      setAiEstimatedTime(estSec);
+      const failedStages: string[] = [];
+      const totalStages = stages.length;
 
-      let currentMs = 0;
-      progressTimerRef.current = setInterval(() => {
-        currentMs += 100;
-        const p = Math.min(95, (currentMs / (estSec * 1000)) * 100);
-        setAiProgress(p);
-      }, 100);
-
-      try {
-        if (controller.signal.aborted) throw new Error('AbortError');
-        const responseText = await callGeminiParsing(finalApiKey, aiExcelText, aiMondayDesc, aiTargetWeek, aiTargetWeekEnd, aiModel, controller.signal);
-        
-        // 주의: parseScheduleRelaxed는 이제 두 번째 파라미터를 내부적으로는 무시하므로 aiTargetWeek를 그대로 넘겨줘도 됨.
-        // 하지만 반환되는 데이터의 각 항목 [week, day, start, end, ...] 의 첫 번째 값(week)을 통해 주차를 가져와야 합니다.
-        const parsedData = parseScheduleRelaxed(responseText, aiTargetWeek);
-        if (parsedData.startDate) detectedStartDate = parsedData.startDate;
-
-        parsedData.schedule.forEach((row: any) => {
-          const week = parseInt(row[0], 10); // AI가 반환한 주차 번호 사용
-          if (isNaN(week) || week < aiTargetWeek || week > aiTargetWeekEnd) return; // 범위를 벗어나거나 이상값이면 무시
-
-          const day = row[1];
-          const start = parseInt(row[2], 10);
-          const end = parseInt(row[3], 10);
-          const subjectName = (row[4] || '').trim();
-          const instName = (row[5] || '').trim();
-          const roomName = (row[6] || '').trim();
-
-          // 공강/휴강 처리
-          const isGonggang = !subjectName || subjectName === '공강' || subjectName === '휴강' || subjectName === '없음';
-          if (isGonggang) return;
-
-          // 신규 강사/강의실/과목 감지
-          const mergedInsts = [...instructors, ...allNewInsts];
-          const mergedRooms = [...classrooms, ...allNewRooms];
-          const mergedSubjs = [...subjects, ...allNewSubjs];
-          if (instName && !mergedInsts.find(i => i.name === instName)) {
-             allNewInsts.push({ id: `inst_${Date.now()}_${Math.random()}`, name: instName });
-          }
-          if (roomName && !mergedRooms.find(c => c.name === roomName)) {
-             allNewRooms.push({ id: `room_${Date.now()}_${Math.random()}`, name: roomName });
-          }
-          if (subjectName && !mergedSubjs.find(s => s.name === subjectName)) {
-             allNewSubjs.push({ id: `subj_${Date.now()}_${Math.random()}`, name: subjectName, mainInstructor: instName, mainLocation: roomName });
-          }
-
-          const unit_id = `unit_ai_${Date.now()}_${week}_${start}_${Math.random()}`;
-          for (let p = start; p <= end; p++) {
-            allNewItems.push({
-              id: `sch_ai_${Date.now()}_${day}_${p}_${Math.random()}`,
-              unit_id,
-              week,
-              day,
-              period: p,
-              subject: subjectName,
-              instructor: instName,
-              location: roomName
-            });
-          }
-          totalAdded += (end - start + 1);
-        });
-
-      } catch (err: any) {
-        if (err.name === 'AbortError') {
-          console.log('AI 분석이 사용자에 의해 취소되었습니다.');
-          return;
+      // 예상 소요 시간 (각 단계당 4초 대기 + 파싱 시간 알파)
+      setAiEstimatedTime(totalStages * 8);
+      
+      for (let i = 0; i < totalStages; i++) {
+        if (controller.signal.aborted) {
+          console.log('AI 분석이 취소되었습니다.');
+          break;
         }
-        throw err;
+
+        const stage = stages[i];
+        setAiLoadingStatus(`총 ${totalStages}개의 청크 중 ${i + 1}번째(${stage.start}~${stage.end}주차) 분석 중...`);
+        setAiProgress(Math.round((i / totalStages) * 100));
+
+        // 두 번째 청크부터는 Rate Limit 회피를 위해 4초 대기
+        if (i > 0) {
+          await new Promise(resolve => {
+            const timeoutId = setTimeout(resolve, 4000);
+            controller.signal.addEventListener('abort', () => {
+              clearTimeout(timeoutId);
+              resolve(void 0);
+            });
+          });
+          if (controller.signal.aborted) break;
+        }
+
+        try {
+          const responseText = await callGeminiParsing(finalApiKey, stage.textChunk, aiMondayDesc, stage.start, stage.end, aiModel, controller.signal);
+          const parsedData = parseScheduleRelaxed(responseText, stage.start);
+          if (!detectedStartDate && parsedData.startDate) detectedStartDate = parsedData.startDate;
+
+          const newInsts: {id: string, name: string}[] = [];
+          const newRooms: {id: string, name: string}[] = [];
+          const newSubjs: {id: string, name: string, mainInstructor: string, mainLocation: string}[] = [];
+
+          parsedData.schedule.forEach((row: any) => {
+            const week = parseInt(row[0], 10);
+            if (isNaN(week) || week < stage.start || week > stage.end) return;
+
+            const day = row[1];
+            const start = parseInt(row[2], 10);
+            const end = parseInt(row[3], 10);
+            const subjectName = (row[4] || '').trim();
+            const instName = (row[5] || '').trim();
+            const roomName = (row[6] || '').trim();
+
+            const isGonggang = !subjectName || subjectName === '공강' || subjectName === '휴강' || subjectName === '없음';
+            if (isGonggang) return;
+
+            const mergedInsts = [...instructors, ...allNewInsts, ...newInsts];
+            const mergedRooms = [...classrooms, ...allNewRooms, ...newRooms];
+            const mergedSubjs = [...subjects, ...allNewSubjs, ...newSubjs];
+            if (instName && !mergedInsts.find(inst => inst.name === instName)) {
+               newInsts.push({ id: `inst_${Date.now()}_${Math.random()}`, name: instName });
+            }
+            if (roomName && !mergedRooms.find(c => c.name === roomName)) {
+               newRooms.push({ id: `room_${Date.now()}_${Math.random()}`, name: roomName });
+            }
+            if (subjectName && !mergedSubjs.find(s => s.name === subjectName)) {
+               newSubjs.push({ id: `subj_${Date.now()}_${Math.random()}`, name: subjectName, mainInstructor: instName, mainLocation: roomName });
+            }
+
+            const unit_id = `unit_ai_${Date.now()}_${week}_${start}_${Math.random()}`;
+            for (let p = start; p <= end; p++) {
+              allNewItems.push({
+                id: `sch_ai_${Date.now()}_${day}_${p}_${Math.random()}`,
+                unit_id,
+                week,
+                day,
+                period: p,
+                subject: subjectName,
+                instructor: instName,
+                location: roomName
+              });
+            }
+            totalAdded += (end - start + 1);
+          });
+
+          allNewInsts = [...allNewInsts, ...newInsts];
+          allNewRooms = [...allNewRooms, ...newRooms];
+          allNewSubjs = [...allNewSubjs, ...newSubjs];
+
+        } catch (err: any) {
+          if (err.name === 'AbortError') {
+            console.log('AI 분석이 취소되었습니다.');
+            break;
+          }
+          console.warn(`${stage.start}~${stage.end}주차 청크 파싱 실패:`, err.message);
+          failedStages.push(`${stage.start}~${stage.end}주차`);
+        }
+      } // end for stage loop
+
+      if (failedStages.length > 0) {
+        console.warn('실패한 청크:', failedStages);
       }
 
       if (allNewInsts.length > 0) setInstructors(prev => [...prev, ...allNewInsts]);
@@ -329,8 +362,9 @@ export default function App() {
         return;
       }
       
+      const rangeLabel = aiTargetWeek === aiTargetWeekEnd ? `${aiTargetWeek}주차` : `${aiTargetWeek}~${aiTargetWeekEnd}주차`;
+      
       if (allNewItems.length > 0) {
-        if (progressTimerRef.current) clearInterval(progressTimerRef.current);
         setAiProgress(100);
       }
 
@@ -359,7 +393,8 @@ export default function App() {
         }));
         if (activeCourseId !== aiTargetCourseId) setActiveCourseId(aiTargetCourseId);
         setCurrentWeek(aiTargetWeek);
-        alert(`기존 과정에 ${rangeLabel} ${totalAdded}개 수업을 성공적으로 추가했습니다! ✨`);
+        const failMsg = failedStages.length > 0 ? `\n\n⚠️ 실패한 청크: ${failedStages.join(', ')} (나중에 해당 주차만 다시 파싱하세요)` : '';
+        alert(`기존 과정에 ${rangeLabel} ${totalAdded}개 수업을 성공적으로 추가했습니다! ✨${failMsg}`);
       }
       
       setIsAiModalOpen(false);
@@ -370,7 +405,6 @@ export default function App() {
       if (e.name !== 'AbortError') alert("에러: " + e.message);
     } finally {
       setTimeout(() => {
-        if (progressTimerRef.current) clearInterval(progressTimerRef.current);
         setIsAiLoading(false);
         setAiLoadingStatus('');
         setAiProgress(0);
@@ -835,9 +869,9 @@ export default function App() {
               <label>사용할 AI 모델 (💡 할당량 초과 에러 시 변경 추천)</label>
               <select value={aiModel} onChange={(e) => setAiModel(e.target.value)}>
                 <option value="gemini-2.5-flash">Gemini 2.5 Flash (초고속/기본)</option>
-                <option value="gemini-1.5-flash">Gemini 1.5 Flash (고속 대체용)</option>
-                <option value="gemini-1.5-pro">Gemini 1.5 Pro (고지능/기본할당량 공유 회피)</option>
+                <option value="gemini-2.0-flash">Gemini 2.0 Flash (고속 대체용/할당량 많음)</option>
                 <option value="gemini-2.0-flash-exp">Gemini 2.0 Flash Exp (실험성 버전)</option>
+                <option value="gemini-1.5-pro">Gemini 1.5 Pro (고지능/기본할당량 공유 회피)</option>
               </select>
             </div>
 

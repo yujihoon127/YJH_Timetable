@@ -1,7 +1,7 @@
 {
   "name": "yjh-timetable",
   "private": true,
-  "version": "20260329-3",
+  "version": "20260329-5",
   "type": "module",
   "scripts": {
     "dev": "vite",
