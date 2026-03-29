@@ -1,9 +1,13 @@
-import { useState, useRef, DragEvent, MouseEvent } from 'react';
+import { useState, useRef } from 'react';
+import type { DragEvent, MouseEvent } from 'react';
 import './index.css';
+import { callGeminiParsing } from './aiService';
+import { parseScheduleRelaxed } from './scheduleParser';
 
+const BUILD_VERSION = '20260329-3';
 const DAYS = ['월', '화', '수', '목', '금'];
 const PERIODS = [1, 2, 3, 4, 5, 6, 7, 8];
-const TOTAL_WEEKS = 25;
+const TOTAL_WEEKS = 30;
 
 interface Instructor { id: string; name: string; }
 interface Classroom { id: string; name: string; }
@@ -64,7 +68,29 @@ export default function App() {
   const [dropBlockSize, setDropBlockSize] = useState<number>(4);
 
   const [splitModeUnit, setSplitModeUnit] = useState<string | null>(null);
-  const pressTimer = useRef<NodeJS.Timeout | null>(null);
+  const pressTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const abortControllerRef = useRef<AbortController | null>(null); // AI 취소 컨트롤러
+  const progressTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+
+  // --- AI 모달 관련 상태 ---
+  const [isAiModalOpen, setIsAiModalOpen] = useState(false);
+  
+  // env 파일에 남아있는 한글 안내 문구 무시 로직
+  const rawEnvKey = import.meta.env.VITE_GEMINI_API_KEY;
+  const envKey = (rawEnvKey && !rawEnvKey.includes('여기에')) ? rawEnvKey : '';
+  
+  const [aiApiKey, setAiApiKey] = useState(() => envKey || localStorage.getItem('timetable_gemini_key') || '');
+  const [aiModel, setAiModel] = useState(() => localStorage.getItem('timetable_gemini_model') || 'gemini-1.5-flash');
+  const [aiExcelText, setAiExcelText] = useState('');
+  const [aiMondayDesc, setAiMondayDesc] = useState('');
+  const [aiTargetMode, setAiTargetMode] = useState<'new' | 'update'>('new');
+  const [aiTargetWeek, setAiTargetWeek] = useState<number>(1);
+  const [aiTargetWeekEnd, setAiTargetWeekEnd] = useState<number>(1);
+  const [aiTargetCourseId, setAiTargetCourseId] = useState<string>('');
+  const [isAiLoading, setIsAiLoading] = useState(false);
+  const [aiLoadingStatus, setAiLoadingStatus] = useState('');
+  const [aiProgress, setAiProgress] = useState<number>(0);
+  const [aiEstimatedTime, setAiEstimatedTime] = useState<number>(0);
 
   // --- 날짜 포맷 헬퍼 함수 ---
   const getAbsoluteDate = (startDate: string, week: number, day: string) => {
@@ -138,6 +164,21 @@ export default function App() {
 
   const { conflictedScheduleIds, courseWarnings } = getAllGlobalConflicts();
 
+  // 강사별 색상 부여 헬퍼 함수
+  const getInstructorColor = (instructorName: string) => {
+    if (!instructorName) return '#ebf4ff'; // 기본
+    let hash = 0;
+    for (let i = 0; i < instructorName.length; i++) {
+      hash = instructorName.charCodeAt(i) + ((hash << 5) - hash);
+    }
+    const colorIndex = Math.abs(hash) % 10;
+    const colors = [
+      '#ffe4e6', '#fce7f3', '#f3e8ff', '#e0e7ff', '#dbeafe', 
+      '#e0f2fe', '#cffafe', '#d1fae5', '#dcfce7', '#fef3c7'
+    ];
+    return colors[colorIndex];
+  };
+
   // 📌 2. 드래그 앤 드롭 시 타 과정과의 충돌을 미리 계산하는 헬퍼 함수
   const checkConflictsOnAction = (newSchedule: ScheduleItem[]) => {
     const otherCourses = courses.filter(c => c.id !== activeCourseId && !c.isDeleted);
@@ -156,6 +197,186 @@ export default function App() {
        });
     });
     return [...new Set(conflicts)];
+  };
+
+  const handleOpenAiModal = () => {
+    setAiTargetCourseId(activeCourseId || courses[0]?.id || '');
+    setIsAiModalOpen(true);
+  };
+
+  const handleCancelAi = () => {
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+      abortControllerRef.current = null;
+    }
+    if (progressTimerRef.current) clearInterval(progressTimerRef.current);
+    setIsAiModalOpen(false);
+    setIsAiLoading(false);
+    setAiLoadingStatus('');
+    setAiProgress(0);
+  };
+
+  const handleAiParseSubmit = async () => {
+    const finalApiKey = aiApiKey.trim() || envKey;
+    if (!finalApiKey) return alert("API 키를 입력해주세요. (모달 창에 직접 입력하거나 .env 파일에 저장하세요)");
+    if (!aiExcelText.trim()) return alert("엑셀 데이터를 입력해주세요.");
+    
+    // UI에서 직접 입력한 경우에만 로컬스토리지에 저장
+    if (aiApiKey.trim()) {
+      localStorage.setItem('timetable_gemini_key', aiApiKey);
+    }
+    localStorage.setItem('timetable_gemini_model', aiModel);
+    setIsAiLoading(true);
+
+    // 새 AbortController 생성
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+
+    try {
+      let totalAdded = 0;
+      let detectedStartDate = '';
+      let allNewInsts: {id: string, name: string}[] = [];
+      let allNewRooms: {id: string, name: string}[] = [];
+      let allNewSubjs: {id: string, name: string, mainInstructor: string, mainLocation: string}[] = [];
+      let allNewItems: ScheduleItem[] = [];
+
+      const rangeLabel = aiTargetWeek === aiTargetWeekEnd ? `${aiTargetWeek}주차` : `${aiTargetWeek}~${aiTargetWeekEnd}주차`;
+      setAiLoadingStatus(`${rangeLabel} 통합 분석 중...`);
+      setAiProgress(0);
+
+      // 예상 소요 시간 계산
+      const weeksCount = aiTargetWeekEnd - aiTargetWeek + 1;
+      let estSec = Math.max(8, Math.floor(weeksCount * 1.5 + 4));
+      if (aiModel === 'gemini-1.5-pro') estSec *= 1.5;
+      setAiEstimatedTime(estSec);
+
+      let currentMs = 0;
+      progressTimerRef.current = setInterval(() => {
+        currentMs += 100;
+        const p = Math.min(95, (currentMs / (estSec * 1000)) * 100);
+        setAiProgress(p);
+      }, 100);
+
+      try {
+        if (controller.signal.aborted) throw new Error('AbortError');
+        const responseText = await callGeminiParsing(finalApiKey, aiExcelText, aiMondayDesc, aiTargetWeek, aiTargetWeekEnd, aiModel, controller.signal);
+        
+        // 주의: parseScheduleRelaxed는 이제 두 번째 파라미터를 내부적으로는 무시하므로 aiTargetWeek를 그대로 넘겨줘도 됨.
+        // 하지만 반환되는 데이터의 각 항목 [week, day, start, end, ...] 의 첫 번째 값(week)을 통해 주차를 가져와야 합니다.
+        const parsedData = parseScheduleRelaxed(responseText, aiTargetWeek);
+        if (parsedData.startDate) detectedStartDate = parsedData.startDate;
+
+        parsedData.schedule.forEach((row: any) => {
+          const week = parseInt(row[0], 10); // AI가 반환한 주차 번호 사용
+          if (isNaN(week) || week < aiTargetWeek || week > aiTargetWeekEnd) return; // 범위를 벗어나거나 이상값이면 무시
+
+          const day = row[1];
+          const start = parseInt(row[2], 10);
+          const end = parseInt(row[3], 10);
+          const subjectName = (row[4] || '').trim();
+          const instName = (row[5] || '').trim();
+          const roomName = (row[6] || '').trim();
+
+          // 공강/휴강 처리
+          const isGonggang = !subjectName || subjectName === '공강' || subjectName === '휴강' || subjectName === '없음';
+          if (isGonggang) return;
+
+          // 신규 강사/강의실/과목 감지
+          const mergedInsts = [...instructors, ...allNewInsts];
+          const mergedRooms = [...classrooms, ...allNewRooms];
+          const mergedSubjs = [...subjects, ...allNewSubjs];
+          if (instName && !mergedInsts.find(i => i.name === instName)) {
+             allNewInsts.push({ id: `inst_${Date.now()}_${Math.random()}`, name: instName });
+          }
+          if (roomName && !mergedRooms.find(c => c.name === roomName)) {
+             allNewRooms.push({ id: `room_${Date.now()}_${Math.random()}`, name: roomName });
+          }
+          if (subjectName && !mergedSubjs.find(s => s.name === subjectName)) {
+             allNewSubjs.push({ id: `subj_${Date.now()}_${Math.random()}`, name: subjectName, mainInstructor: instName, mainLocation: roomName });
+          }
+
+          const unit_id = `unit_ai_${Date.now()}_${week}_${start}_${Math.random()}`;
+          for (let p = start; p <= end; p++) {
+            allNewItems.push({
+              id: `sch_ai_${Date.now()}_${day}_${p}_${Math.random()}`,
+              unit_id,
+              week,
+              day,
+              period: p,
+              subject: subjectName,
+              instructor: instName,
+              location: roomName
+            });
+          }
+          totalAdded += (end - start + 1);
+        });
+
+      } catch (err: any) {
+        if (err.name === 'AbortError') {
+          console.log('AI 분석이 사용자에 의해 취소되었습니다.');
+          return;
+        }
+        throw err;
+      }
+
+      if (allNewInsts.length > 0) setInstructors(prev => [...prev, ...allNewInsts]);
+      if (allNewRooms.length > 0) setClassrooms(prev => [...prev, ...allNewRooms]);
+      if (allNewSubjs.length > 0) setSubjects(prev => [...prev, ...allNewSubjs]);
+
+      if (allNewItems.length === 0) {
+        alert("일정 추출에 실패했습니다. 형식 또는 응답을 확인해주세요.");
+        setIsAiLoading(false);
+        return;
+      }
+      
+      if (allNewItems.length > 0) {
+        if (progressTimerRef.current) clearInterval(progressTimerRef.current);
+        setAiProgress(100);
+      }
+
+      if (aiTargetMode === 'new') {
+        const newCourse: Course = { 
+          id: `course_${Date.now()}`, 
+          name: `새로운 과정 (AI)`, 
+          startDate: detectedStartDate, 
+          endDate: '', 
+          status: 'editing', 
+          isDeleted: false, 
+          schedule: allNewItems 
+        };
+        setCourses([...courses, newCourse]);
+        setActiveCourseId(newCourse.id);
+        setCurrentWeek(aiTargetWeek);
+        alert(`새 과정을 생성하고 ${rangeLabel} ${totalAdded}개 수업을 등록했습니다!${detectedStartDate ? `\n📅 시작일 감지: ${detectedStartDate}` : '\n⚠️ 시작일을 감지하지 못했습니다. 직접 입력해주세요.'} ✨`);
+      } else {
+        setCourses(prev => prev.map(c => {
+          if (c.id === aiTargetCourseId) {
+            // 해당 주차 범위의 기존 데이터 제거 후 새 데이터 삽입
+            const filteredSchedule = c.schedule.filter(s => s.week < aiTargetWeek || s.week > aiTargetWeekEnd);
+            return { ...c, schedule: [...filteredSchedule, ...allNewItems], status: 'editing' as const };
+          }
+          return c;
+        }));
+        if (activeCourseId !== aiTargetCourseId) setActiveCourseId(aiTargetCourseId);
+        setCurrentWeek(aiTargetWeek);
+        alert(`기존 과정에 ${rangeLabel} ${totalAdded}개 수업을 성공적으로 추가했습니다! ✨`);
+      }
+      
+      setIsAiModalOpen(false);
+      setAiExcelText('');
+      setAiMondayDesc('');
+
+    } catch (e: any) {
+      if (e.name !== 'AbortError') alert("에러: " + e.message);
+    } finally {
+      setTimeout(() => {
+        if (progressTimerRef.current) clearInterval(progressTimerRef.current);
+        setIsAiLoading(false);
+        setAiLoadingStatus('');
+        setAiProgress(0);
+        abortControllerRef.current = null;
+      }, 500); // 100% 진행도를 잠시 보여주기 위한 딜레이
+    }
   };
 
   // --- 과정 저장 및 상태 변경 ---
@@ -216,8 +437,8 @@ export default function App() {
   };
 
   // 📌 강사 변경 시 중복 검사 도입
-  const handleScheduleChange = (scheduleId: string, key: 'instructor' | 'location', val: string) => { 
-    const nextSchedule = activeCourse.schedule.map(item => item.id === scheduleId ? { ...item, [key]: val } : item);
+  const handleScheduleChange = (unit_id: string, key: 'instructor' | 'location', val: string) => { 
+    const nextSchedule = activeCourse.schedule.map(item => item.unit_id === unit_id ? { ...item, [key]: val } : item);
     if (key === 'instructor') {
       const conflicts = checkConflictsOnAction(nextSchedule);
       if (conflicts.length > 0) {
@@ -240,7 +461,7 @@ export default function App() {
     setSplitModeUnit(null); 
   };
 
-  const handleDragStart = (e: DragEvent<HTMLDivElement>, type: 'NEW_SUBJECT' | 'MOVE_UNIT', data: any, anchorPeriod?: number) => {
+  const handleDragStart = (e: DragEvent<HTMLDivElement>, type: 'NEW_SUBJECT' | 'MOVE_UNIT', data: any) => {
     clearPressTimer(); 
     if (type === 'MOVE_UNIT' && splitModeUnit === (data as ScheduleItem).unit_id) { e.preventDefault(); return; }
     if (type === 'MOVE_UNIT') {
@@ -337,7 +558,10 @@ export default function App() {
           <>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '15px' }}>
               <h3 style={{ margin: 0, borderBottom: 'none', padding: 0 }}>진행 중인 과정</h3>
-              <button onClick={handleAddCourse} className="add-course-btn">+ 새 과정</button>
+              <div style={{ display: 'flex', gap: '8px' }}>
+                <button onClick={handleOpenAiModal} className="add-course-btn" style={{ backgroundColor: '#8b5cf6' }}>✨ 엑셀 붙여넣기(AI)</button>
+                <button onClick={handleAddCourse} className="add-course-btn">+ 새 과정</button>
+              </div>
             </div>
             <div className="course-list">
               {activeCoursesList.map(course => (
@@ -414,6 +638,7 @@ export default function App() {
             {viewMode === 'course' && `📅 과정 주간 시간표`}
             {viewMode === 'instructor' && `🔍 강사별 통합 배정 조회`}
             {viewMode === 'classroom' && `🔍 강의실별 통합 배정 조회`}
+            <span style={{ fontSize: '0.55em', color: '#94a3b8', marginLeft: 12, fontWeight: 400 }}>v{BUILD_VERSION}</span>
           </h1>
           {viewMode === 'course' && <button onClick={handleSaveAll} className="save-all-btn">💾 전체 저장</button>}
         </div>
@@ -474,20 +699,23 @@ export default function App() {
                           <div
                             className={`class-card ${isNextSameUnit ? 'merge-bottom' : ''} ${isPrevSameUnit ? 'merge-top' : ''} ${isConflicted ? 'conflicted-card' : ''}`}
                             draggable={splitModeUnit !== classItem.unit_id} 
+                            style={{ backgroundColor: getInstructorColor(classItem.instructor) }}
                             onMouseDown={() => handleMouseDown(classItem.unit_id)}
                             onMouseUp={clearPressTimer} onMouseLeave={clearPressTimer} onClick={(e) => e.stopPropagation()} 
-                            onDragStart={(e) => handleDragStart(e, 'MOVE_UNIT', classItem, classItem.period)}
+                            onDragStart={(e) => handleDragStart(e, 'MOVE_UNIT', classItem)}
                           >
                             {!isPrevSameUnit && (
-                              <div className="card-header">
-                                <div className="subject">{classItem.subject}</div>
-                                <button className="delete-btn" onClick={(e) => handleDeleteScheduleUnit(classItem.unit_id, e)}>✕</button>
-                              </div>
+                              <>
+                                <div className="card-header">
+                                  <div className="subject">{classItem.subject}</div>
+                                  <button className="delete-btn" onClick={(e) => handleDeleteScheduleUnit(classItem.unit_id, e)}>✕</button>
+                                </div>
+                                <div className="details">
+                                  <select className="inline-select" value={classItem.instructor} onChange={(e) => handleScheduleChange(classItem.unit_id, 'instructor', e.target.value)} onClick={(e) => e.stopPropagation()}>{instructors.map(inst => <option key={inst.id} value={inst.name}>{inst.name}</option>)}</select>
+                                  <select className="inline-select" value={classItem.location} onChange={(e) => handleScheduleChange(classItem.unit_id, 'location', e.target.value)} onClick={(e) => e.stopPropagation()}>{classrooms.map(room => <option key={room.id} value={room.name}>{room.name}</option>)}</select>
+                                </div>
+                              </>
                             )}
-                            <div className="details" style={{ opacity: isPrevSameUnit ? 0.7 : 1 }}>
-                              <select className="inline-select" value={classItem.instructor} onChange={(e) => handleScheduleChange(classItem.id, 'instructor', e.target.value)} onClick={(e) => e.stopPropagation()}>{instructors.map(inst => <option key={inst.id} value={inst.name}>{inst.name}</option>)}</select>
-                              <select className="inline-select" value={classItem.location} onChange={(e) => handleScheduleChange(classItem.id, 'location', e.target.value)} onClick={(e) => e.stopPropagation()}>{classrooms.map(room => <option key={room.id} value={room.name}>{room.name}</option>)}</select>
-                            </div>
                             {splitModeUnit === classItem.unit_id && (
                               <div className="split-overlay" style={{ flexDirection: 'row', gap: '8px' }}>
                                 <button onClick={(e) => handleSplitInHalf(classItem.unit_id, e)}>✂️ 반으로 쪼개기</button>
@@ -495,7 +723,7 @@ export default function App() {
                               </div>
                             )}
                           </div>
-                        ) : ( <div className="empty-cell">비어있음</div> )}
+                        ) : ( <div className="empty-cell"><span className="gonggang-label">공강</span></div> )}
                       </td>
                     );
                   } 
@@ -591,6 +819,98 @@ export default function App() {
           <div className="instructor-tags">{classrooms.map((room) => <span key={room.id} className="inst-tag room-tag">{room.name}<span className="delete-tag-btn" onClick={() => handleDeleteClassroom(room.id)}>✕</span></span>)}</div>
         </div>
       </div>
+
+      {isAiModalOpen && (
+        <div className="modal-overlay" onClick={() => setIsAiModalOpen(false)}>
+          <div className="modal-content" onClick={(e) => e.stopPropagation()} style={{ width: '600px', maxWidth: '90vw' }}>
+            <h2 style={{ marginTop: 0 }}>✨ 엑셀 붙여넣기 (AI)</h2>
+            <p style={{ color: '#64748b', fontSize: '14px' }}>세로형 다중 엑셀 셀 데이터를 그대로 복사(Ctrl+C)하여 아래에 붙여넣어주세요.</p>
+            
+            <div className="form-group">
+              <label>Gemini API 키 (최초 1회만 필요)</label>
+              <input type="password" value={aiApiKey} onChange={(e) => setAiApiKey(e.target.value)} placeholder="AI API 키를 입력하세요" />
+            </div>
+
+            <div className="form-group" style={{ marginTop: '5px' }}>
+              <label>사용할 AI 모델 (💡 할당량 초과 에러 시 변경 추천)</label>
+              <select value={aiModel} onChange={(e) => setAiModel(e.target.value)}>
+                <option value="gemini-2.5-flash">Gemini 2.5 Flash (초고속/기본)</option>
+                <option value="gemini-1.5-flash">Gemini 1.5 Flash (고속 대체용)</option>
+                <option value="gemini-1.5-pro">Gemini 1.5 Pro (고지능/기본할당량 공유 회피)</option>
+                <option value="gemini-2.0-flash-exp">Gemini 2.0 Flash Exp (실험성 버전)</option>
+              </select>
+            </div>
+
+            <div className="form-row" style={{ display: 'flex', gap: '10px', marginTop: '5px' }}>
+              <div className="form-group" style={{ flex: 1 }}>
+                <label>생성 방식</label>
+                <select value={aiTargetMode} onChange={(e) => setAiTargetMode(e.target.value as 'new' | 'update')}>
+                  <option value="new">새로운 코스 생성</option>
+                  <option value="update">기존 커리큘럼에 이어서 추가</option>
+                </select>
+              </div>
+              <div className="form-group" style={{ flex: 1 }}>
+                <label>시작 주차</label>
+                <input type="number" min={1} max={TOTAL_WEEKS} value={aiTargetWeek}
+                  onChange={(e) => { const v = Number(e.target.value); setAiTargetWeek(v); if (aiTargetWeekEnd < v) setAiTargetWeekEnd(v); }} />
+              </div>
+              <div className="form-group" style={{ flex: 1 }}>
+                <label>종료 주차 (다주 파싱시 설정)</label>
+                <input type="number" min={1} max={TOTAL_WEEKS} value={aiTargetWeekEnd}
+                  onChange={(e) => setAiTargetWeekEnd(Number(e.target.value))}
+                  onBlur={(e) => { const v = Number(e.target.value); setAiTargetWeekEnd(Math.max(aiTargetWeek, Math.min(TOTAL_WEEKS, v || aiTargetWeek))); }} />
+              </div>
+            </div>
+
+            {aiTargetMode === 'update' && (
+              <div className="form-group">
+                <label>대상 과정 선택</label>
+                <select value={aiTargetCourseId} onChange={(e) => setAiTargetCourseId(e.target.value)}>
+                  {activeCoursesList.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
+                </select>
+              </div>
+            )}
+
+            <div className="form-group">
+              <label>이번 주(월요일) 특이사항 설명 (선택)</label>
+              <input type="text" value={aiMondayDesc} onChange={(e) => setAiMondayDesc(e.target.value)} placeholder="예: 첫날이라 오리엔테이션 4시간 함" />
+            </div>
+
+            <div className="form-group">
+              <label>엑셀 데이터 복사 붙여넣기 (Ctrl+V)</label>
+              <textarea 
+                value={aiExcelText} 
+                onChange={(e) => setAiExcelText(e.target.value)} 
+                rows={10} 
+                placeholder="여기에 엑셀 데이터를 복사하여 붙여넣어주세요..."
+                style={{ width: '100%', padding: '10px', whiteSpace: 'pre' }}
+              />
+            </div>
+
+            {isAiLoading && (
+              <div className="ai-progress-wrapper" style={{ marginTop: '5px' }}>
+                <div className="ai-progress-container">
+                  <div className="ai-progress-bar" style={{ width: `${aiProgress}%` }} />
+                </div>
+                <div className="ai-progress-text">
+                  ⏳ 예상 소요 시간: 약 {aiEstimatedTime}초 ({Math.floor(aiProgress)}%)
+                </div>
+              </div>
+            )}
+
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px', marginTop: '10px' }}>
+              {isAiLoading ? (
+                <button onClick={handleCancelAi} style={{ padding: '10px 16px', background: '#ef4444', color: 'white', border: 'none', borderRadius: '4px', cursor: 'pointer', fontWeight: 'bold' }}>⏹ 분석 취소</button>
+              ) : (
+                <button onClick={handleCancelAi} style={{ padding: '10px 16px', background: '#e2e8f0', border: 'none', borderRadius: '4px', cursor: 'pointer', fontWeight: 'bold' }}>취소</button>
+              )}
+              <button onClick={handleAiParseSubmit} disabled={isAiLoading || !aiExcelText.trim()} style={{ padding: '10px 16px', background: '#8b5cf6', color: 'white', border: 'none', borderRadius: '4px', cursor: isAiLoading ? 'wait' : 'pointer', fontWeight: 'bold' }}>
+                {isAiLoading ? `💡 ${aiLoadingStatus || 'AI 파싱 중...'}` : '시간표 생성하기 ✨'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -1,7 +1,7 @@
 {
-  "name": "vite-react-typescript-starter",
+  "name": "yjh-timetable",
   "private": true,
-  "version": "0.0.0",
+  "version": "20260329-3",
   "type": "module",
   "scripts": {
     "dev": "vite",

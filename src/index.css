@@ -123,3 +123,15 @@ input[type="text"] { width: 100%; }
 .split-overlay button { background-color: #ef4444; color: white; border: none; padding: 5px 10px; border-radius: 4px; font-weight: bold; cursor: pointer; box-shadow: 0 2px 5px rgba(0,0,0,0.2); }
 .split-overlay button:hover { background-color: #dc2626; transform: scale(1.05); }
 .empty-cell { color: #cbd5e1; font-size: 0.8em; display: flex; align-items: center; justify-content: center; height: 100%; }
+.gonggang-label { background: #f1f5f9; color: #94a3b8; font-size: 0.75em; font-weight: 600; padding: 2px 8px; border-radius: 10px; border: 1px dashed #cbd5e1; letter-spacing: 1px; }
+
+/* --- AI Modal Styles --- */
+.ai-progress-container { width: 100%; height: 6px; background: #e2e8f0; border-radius: 3px; overflow: hidden; margin-top: 15px; position: relative; }
+.ai-progress-bar { height: 100%; background: linear-gradient(90deg, #8b5cf6, #ec4899); transition: width 0.3s linear; border-radius: 3px; }
+.ai-progress-text { font-size: 0.8em; color: #64748b; margin-top: 5px; text-align: right; }
+.modal-overlay { position: fixed; top: 0; left: 0; width: 100vw; height: 100vh; background-color: rgba(0, 0, 0, 0.4); display: flex; align-items: center; justify-content: center; z-index: 1000; }
+.modal-content { background: white; padding: 25px; border-radius: 12px; box-shadow: 0 10px 25px rgba(0,0,0,0.1); display: flex; flex-direction: column; gap: 15px; }
+.form-group { display: flex; flex-direction: column; gap: 5px; text-align: left; }
+.form-group label { font-size: 0.9em; font-weight: bold; color: #334155; }
+.form-group input, .form-group textarea, .form-group select { border: 1px solid #cbd5e1; border-radius: 6px; padding: 8px 12px; font-family: inherit; font-size: 0.95em; }
+.form-group input:focus, .form-group textarea:focus, .form-group select:focus { border-color: #8b5cf6; outline: none; box-shadow: 0 0 0 2px rgba(139, 92, 246, 0.2); }
